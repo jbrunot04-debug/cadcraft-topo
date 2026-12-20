@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use cadcraft_doc::{EntityKind, HAlign, Handle, LwPolyline, Point, PolyfaceMesh, Text, VAlign};
-use cadcraft_geom::topo::{PointTopo, Tin, courbes_de_niveau, lire_semis, trianguler};
+use cadcraft_geom::topo::{MAX_NIVEAUX, PointTopo, Tin, courbes_de_niveau, lire_semis, nombre_de_niveaux, trianguler};
 use cadcraft_geom::{PolyVertex, Vec2, Vec3};
 use serde_json::{Value, json};
 
@@ -30,7 +30,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("topoimport", "Import Survey Points", run_topoimport)
             .menu(&["Tools", "Survey", "Import Survey Points"])
             .params(
-                "{path? | text?, ordre?: MXYZC|MXYZ|XYZ|XYZC (défaut MXYZC), hauteurTexte? (défaut 0.5), etiquettes?: bool (défaut true)} → {lues, importees, ignorees: [{ligne, raison}], calques}",
+                "{path? | text?, ordre?: auto|MXYZC|MXYZ|XYZC|XYZ (défaut auto), hauteurTexte? (défaut 0.5), etiquettes?: bool (défaut true)} → {lues, importees, ignorees: [{ligne, raison}], calques}",
             )
             .interactive(|_| Ok(Box::new(TopoImportM))),
         CommandSpec::new("mnt", "Create Terrain Model", run_mnt)
@@ -100,17 +100,16 @@ fn cle_xy(p: Vec3) -> (i64, i64) {
 fn run_topoimport(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "topoimport";
     let texte = texte_source(CMD, p)?;
-    let ordre = str_param(p, "ordre").unwrap_or("MXYZC");
+    let ordre = str_param(p, "ordre").unwrap_or("auto");
     let hauteur = size_param(CMD, p, "hauteurTexte", false)?.unwrap_or(HAUTEUR_TEXTE);
     let etiquettes = bool_or(p, "etiquettes", true);
     let semis = lire_semis(&texte, ordre);
     let mut ignorees = semis.ignorees.clone();
 
     // PHASE 1 : écarter les doublons XY (on garde le premier), en conservant le n° de ligne.
-    let numeros = numeros_de_ligne(&texte, &semis.ignorees);
     let mut vus: HashMap<(i64, i64), Vec<(Vec3, String)>> = HashMap::new();
     let mut retenus: Vec<&PointTopo> = Vec::with_capacity(semis.points.len());
-    for (pt, ligne) in semis.points.iter().zip(numeros) {
+    for pt in &semis.points {
         let cle = cle_xy(pt.p);
         // Les cases voisines couvrent les points à moins d'1 mm de part et d'autre d'une limite.
         let premier = (-1..=1)
@@ -120,10 +119,11 @@ fn run_topoimport(s: &mut Session, p: &Value) -> Result<Value> {
             .find(|(q, _)| q.xy().dist(pt.p.xy()) < TOL_DOUBLON)
             .map(|(_, m)| m.clone());
         if let Some(premier) = premier {
-            ignorees.push((ligne, format!("doublon du point {premier}")));
+            ignorees.push((pt.ligne, format!("doublon du point {premier}")));
             continue;
         }
-        vus.entry(cle).or_default().push((pt.p, pt.matricule.clone()));
+        let nom = if pt.matricule.is_empty() { format!("de la ligne {}", pt.ligne) } else { pt.matricule.clone() };
+        vus.entry(cle).or_default().push((pt.p, nom));
         retenus.push(pt);
     }
     if retenus.is_empty() {
@@ -154,16 +154,6 @@ fn run_topoimport(s: &mut Session, p: &Value) -> Result<Value> {
         "ignorees": ignorees.iter().map(|(l, r)| json!({ "ligne": l, "raison": r })).collect::<Vec<_>>(),
         "calques": calques,
     }))
-}
-
-/// Les n° de ligne (1-based) des points lus, dans l'ordre : les lignes non vides moins les écartées.
-fn numeros_de_ligne(texte: &str, ignorees: &[(usize, String)]) -> Vec<usize> {
-    texte
-        .lines()
-        .enumerate()
-        .filter(|(i, l)| !l.trim().trim_start_matches('\u{feff}').is_empty() && !ignorees.iter().any(|(n, _)| *n == i + 1))
-        .map(|(i, _)| i + 1)
-        .collect()
 }
 
 /// Les handles d'une liste JSON (`ruptures`).
@@ -299,6 +289,10 @@ fn run_courbes(s: &mut Session, p: &Value) -> Result<Value> {
     let cotes = bool_or(p, "cotes", true);
     let hauteur = size_param(CMD, p, "hauteurTexte", false)?.unwrap_or(HAUTEUR_TEXTE);
     let tin = mnt_choisi(s, CMD, p)?;
+    let n = nombre_de_niveaux(&tin, equidistance);
+    if n > MAX_NIVEAUX {
+        return Err(bad(CMD, format!("trop de courbes : plus de {MAX_NIVEAUX} niveaux avec une équidistance de {equidistance}")));
+    }
 
     // PHASE 1 : calcul des courbes.
     let courbes = courbes_de_niveau(&tin, equidistance);

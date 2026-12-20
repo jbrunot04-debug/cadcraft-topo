@@ -239,3 +239,32 @@ fn altimnt_au_clavier_donne_le_z_de_chaque_point_jusqu_a_entree() {
     s.cmdline("50,50").unwrap();
     assert!(s.log.iter().any(|l| l.contains("hors du MNT")), "{:?}", s.log);
 }
+
+// ---------- retours de relecture ----------
+
+#[test]
+fn courbes_refuse_une_equidistance_qui_donnerait_trop_de_courbes() {
+    let mut s = Session::new();
+    s.execute("topoimport", &json!({ "text": cone_semis(), "ordre": "MXYZ", "etiquettes": false })).unwrap();
+    s.execute("mnt", &json!({})).unwrap();
+    let e = s.execute("courbes", &json!({ "equidistance": 1e-5 })).unwrap_err().to_string();
+    assert!(e.contains("trop de courbes"), "{e}");
+    assert!(polylignes(&s).is_empty());
+}
+
+#[test]
+fn topoimport_au_clavier_reconnait_un_fichier_xyz() {
+    let dir = crate::temp_dir::TempDir::new("topo");
+    let chemin = dir.file("xyz.txt", "700000.0 6600000.0 10.5\n700010.0 6600000.0 11.0\n700000.0 6600010.0 12.0\n");
+    let mut s = Session::new();
+    s.cmdline("topoimport").unwrap();
+    s.cmdline(&chemin).unwrap();
+    assert_eq!(points(&s).len(), 3, "{:?}", s.log.iter().rev().take(3).collect::<Vec<_>>());
+}
+
+#[test]
+fn un_doublon_sans_matricule_cite_la_ligne_du_premier() {
+    let mut s = Session::new();
+    let r = s.execute("topoimport", &json!({ "text": "0 0 1\n0 0 2\n", "ordre": "XYZ" })).unwrap();
+    assert!(r["ignorees"][0]["raison"].as_str().unwrap().contains("ligne 1"), "{r}");
+}

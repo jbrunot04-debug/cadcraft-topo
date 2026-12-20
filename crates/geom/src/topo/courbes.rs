@@ -13,6 +13,37 @@ pub struct Courbe {
     pub fermee: bool,
 }
 
+/// Au-delà, on refuse de tracer (équidistance trop petite pour le relief).
+pub const MAX_NIVEAUX: usize = 10_000;
+
+/// Le nombre de niveaux entre l'altitude mini et maxi du MNT.
+pub fn nombre_de_niveaux(tin: &Tin, equidistance: f64) -> usize {
+    if !(equidistance.is_finite() && equidistance > 0.0) {
+        return 0;
+    }
+    let (mut zmin, mut zmax) = (f64::INFINITY, f64::NEG_INFINITY);
+    for tri in &tin.triangles {
+        for &i in tri {
+            if let Some(p) = tin.sommets.get(i as usize).filter(|p| p.z.is_finite()) {
+                zmin = zmin.min(p.z);
+                zmax = zmax.max(p.z);
+            }
+        }
+    }
+    if zmin > zmax {
+        return 0;
+    }
+    let n = (zmax / equidistance).floor() - (zmin / equidistance).ceil() + 1.0;
+    if !n.is_finite() || n > (MAX_NIVEAUX + 1) as f64 { MAX_NIVEAUX + 1 } else { n.max(0.0) as usize }
+}
+
+/// L'altitude du niveau k, arrondie au nanomètre (17 × 0.1 = 1.7, pas 1.7000000000000002).
+fn niveau(k: i64, equidistance: f64) -> f64 {
+    let z = k as f64 * equidistance;
+    let r = (z * 1e9).round() / 1e9;
+    if r.is_finite() { r } else { z }
+}
+
 /// Un segment de courbe dans un triangle : ses deux bouts, chacun repéré par l'arête traversée.
 type Segment = ((u32, u32), Vec2, (u32, u32), Vec2);
 
@@ -21,7 +52,7 @@ type Segment = ((u32, u32), Vec2, (u32, u32), Vec2);
 /// passe par lui sans segment en double. Une équidistance nulle, négative ou non finie ne donne
 /// rien.
 pub fn courbes_de_niveau(tin: &Tin, equidistance: f64) -> Vec<Courbe> {
-    if !(equidistance.is_finite() && equidistance > 0.0) {
+    if !(equidistance.is_finite() && equidistance > 0.0) || nombre_de_niveaux(tin, equidistance) > MAX_NIVEAUX {
         return Vec::new();
     }
     // PHASE 1 : les segments de chaque triangle, rangés par niveau k (z = k × équidistance).
@@ -33,11 +64,14 @@ pub fn courbes_de_niveau(tin: &Tin, equidistance: f64) -> Vec<Courbe> {
         if !(zmin.is_finite() && zmax.is_finite()) {
             continue;
         }
-        let k0 = (zmin / equidistance).floor() as i64 + 1;
-        let k1 = (zmax / equidistance).floor() as i64;
+        // Une marge d'un niveau de chaque côté, puis le même test que pour les sommets : la
+        // division et la multiplication ne tombent pas toujours juste (1.7 / 0.1 = 17, mais
+        // 17 × 0.1 > 1.7).
+        let k0 = (zmin / equidistance).floor() as i64 - 1;
+        let k1 = (zmax / equidistance).floor() as i64 + 1;
         for k in k0..=k1 {
-            let niveau = k as f64 * equidistance;
-            if niveau <= zmin {
+            let niveau = niveau(k, equidistance);
+            if niveau <= zmin || niveau > zmax {
                 continue;
             }
             let mut bouts: Vec<((u32, u32), Vec2)> = Vec::with_capacity(2);
@@ -63,7 +97,7 @@ pub fn courbes_de_niveau(tin: &Tin, equidistance: f64) -> Vec<Courbe> {
         for points_et_fermee in chainer(segs) {
             let (points, fermee) = points_et_fermee;
             if points.len() >= 2 {
-                courbes.push(Courbe { z: k as f64 * equidistance, points, fermee });
+                courbes.push(Courbe { z: niveau(k, equidistance), points, fermee });
             }
         }
     }
@@ -173,6 +207,24 @@ mod tests {
             assert!(c.len() <= 1, "z = {z} : {} courbes", c.len());
             assert!(c.iter().all(|c| pas_de_doublon_consecutif(c)));
         }
+    }
+
+    /// Un sommet à 1.7 avec une équidistance de 0.1 : 1.7 / 0.1 = 17 mais 17 × 0.1 > 1.7.
+    #[test]
+    fn une_courbe_par_un_sommet_reste_continue_malgre_l_arrondi() {
+        let pts = [(0.0, 0.0, 1.7), (10.0, 0.0, 1.8), (5.0, 8.0, 1.8), (5.0, -8.0, 1.8), (-5.0, 8.0, 1.6), (-5.0, -8.0, 1.6), (-10.0, 0.0, 1.6)]
+            .map(|(x, y, z)| Vec3::new(x, y, z));
+        let cs = courbes_de_niveau(&trianguler(&pts, &[], None).unwrap(), 0.1);
+        let c17: Vec<&Courbe> = cs.iter().filter(|c| (c.z - 1.7).abs() < 1e-6).collect();
+        assert_eq!(c17.len(), 1, "{c17:?}");
+        assert_eq!(c17[0].z, 1.7, "altitude arrondie");
+    }
+
+    #[test]
+    fn trop_de_niveaux_ne_donne_rien() {
+        assert!(courbes_de_niveau(&cone(), 1e-300).is_empty());
+        assert!(nombre_de_niveaux(&cone(), 1e-5) > MAX_NIVEAUX);
+        assert_eq!(nombre_de_niveaux(&cone(), 2.0), 6, "0, 2, 4, 6, 8 et 10");
     }
 
     #[test]
