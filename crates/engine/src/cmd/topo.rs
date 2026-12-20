@@ -3,9 +3,9 @@
 
 use std::collections::HashMap;
 
-use cadcraft_doc::{EntityKind, HAlign, Handle, Point, PolyfaceMesh, Text, VAlign};
-use cadcraft_geom::Vec3;
-use cadcraft_geom::topo::{PointTopo, Tin, lire_semis, trianguler};
+use cadcraft_doc::{EntityKind, HAlign, Handle, LwPolyline, Point, PolyfaceMesh, Text, VAlign};
+use cadcraft_geom::{PolyVertex, Vec2, Vec3};
+use cadcraft_geom::topo::{PointTopo, Tin, courbes_de_niveau, lire_semis, trianguler};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, bool_or, size_param, str_param, targets};
@@ -22,6 +22,8 @@ pub const CALQUE_POINTS: &str = "TOPO_POINTS";
 pub const CALQUE_MAT: &str = "TOPO_MAT";
 pub const CALQUE_ALT: &str = "TOPO_ALT";
 pub const CALQUE_MNT: &str = "MNT";
+pub const CALQUE_NORMALES: &str = "COURBES_NORMALES";
+pub const CALQUE_MAITRESSES: &str = "COURBES_MAITRESSES";
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -34,6 +36,11 @@ pub fn specs() -> Vec<CommandSpec> {
             .menu(&["Topo", "Créer le MNT"])
             .params(
                 "{handles? (défaut : la sélection, sinon tous les points de l'espace courant), ruptures?: [handles de polylignes 3D], areteMax?: longueur maximale d'arête} → {handle, sommets, triangles}",
+            ),
+        CommandSpec::new("courbes", "Courbes de niveau", run_courbes)
+            .menu(&["Topo", "Courbes de niveau"])
+            .params(
+                "{handle? (MNT ; défaut : le maillage sélectionné, sinon le dernier du calque MNT), equidistance (> 0), maitresse?: une courbe sur N (défaut 5), cotes?: bool (défaut true), hauteurTexte? (défaut 0.5)} → {normales, maitresses}",
             ),
     ]
 }
@@ -204,4 +211,115 @@ pub(crate) fn polyface_de(tin: &Tin) -> PolyfaceMesh {
         vertices: tin.sommets.clone(),
         faces: tin.triangles.iter().map(|t| [t[0] as i32 + 1, t[1] as i32 + 1, t[2] as i32 + 1, 0]).collect(),
     }
+}
+
+/// Le MNT à utiliser : `handle`, sinon le maillage polyface sélectionné, sinon le dernier
+/// maillage du calque MNT de l'espace courant.
+pub(crate) fn mnt_choisi(s: &Session, cmd: &str, p: &Value) -> Result<Tin> {
+    let doc = s.doc()?;
+    let maillage = |h: Handle| match doc.entity(h).map(|e| &e.kind) {
+        Some(EntityKind::PolyfaceMesh(m)) => Some(m.clone()),
+        _ => None,
+    };
+    let m = match p.get("handle") {
+        Some(v) if !v.is_null() => {
+            let h = v.as_str().and_then(Handle::parse_hex).or_else(|| v.as_u64().map(Handle)).ok_or_else(|| bad(cmd, format!("`handle` : {v} n'est pas un handle")))?;
+            Some(maillage(h).ok_or_else(|| bad(cmd, format!("{} n'est pas un maillage polyface", h.hex())))?)
+        }
+        _ => s.selection().into_iter().find_map(maillage).or_else(|| {
+            doc.space(&s.space()).and_then(|st| {
+                st.iter_rev().find_map(|e| match &e.kind {
+                    EntityKind::PolyfaceMesh(m) if e.common.layer.eq_ignore_ascii_case(CALQUE_MNT) => Some(m.clone()),
+                    _ => None,
+                })
+            })
+        }),
+    };
+    let m = m.ok_or_else(|| bad(cmd, "aucun MNT : lancer d'abord MNT, ou sélectionner un maillage"))?;
+    let tin = tin_depuis_polyface(&m);
+    if tin.triangles.is_empty() {
+        return Err(bad(cmd, "le maillage n'a aucune face"));
+    }
+    Ok(tin)
+}
+
+/// Un maillage polyface en MNT : faces à 3 sommets, ou 4 coupées en deux triangles.
+pub(crate) fn tin_depuis_polyface(m: &PolyfaceMesh) -> Tin {
+    let n = m.vertices.len() as u32;
+    let mut triangles = Vec::with_capacity(m.faces.len());
+    for f in &m.faces {
+        let idx: Vec<u32> = f.iter().take_while(|&&i| i != 0).map(|i| i.unsigned_abs() - 1).collect();
+        if idx.iter().any(|&i| i >= n) {
+            continue;
+        }
+        match idx[..] {
+            [a, b, c] => triangles.push([a, b, c]),
+            [a, b, c, d] => {
+                triangles.push([a, b, c]);
+                triangles.push([a, c, d]);
+            }
+            _ => {}
+        }
+    }
+    Tin { sommets: m.vertices.clone(), triangles }
+}
+
+/// Une cote d'altitude : entière sans décimale, sinon à 2 décimales.
+fn texte_cote(z: f64) -> String {
+    if (z - z.round()).abs() < 1e-9 { format!("{:.0}", z.round()) } else { format!("{z:.2}") }
+}
+
+fn run_courbes(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "courbes";
+    let equidistance = size_param(CMD, p, "equidistance", false)?.ok_or_else(|| bad(CMD, "`equidistance` (nombre > 0) est requise"))?;
+    let maitresse = match p.get("maitresse") {
+        None | Some(Value::Null) => 5,
+        Some(v) => v.as_u64().filter(|m| *m >= 1).ok_or_else(|| bad(CMD, "`maitresse` doit être un entier ≥ 1"))? as i64,
+    };
+    let cotes = bool_or(p, "cotes", true);
+    let hauteur = size_param(CMD, p, "hauteurTexte", false)?.unwrap_or(HAUTEUR_TEXTE);
+    let tin = mnt_choisi(s, CMD, p)?;
+
+    // PHASE 1 : calcul des courbes.
+    let courbes = courbes_de_niveau(&tin, equidistance);
+    // PHASE 2 : création des polylignes (et des cotes sur les maîtresses).
+    let (mut normales, mut maitresses) = (0usize, 0usize);
+    for c in &courbes {
+        let k = (c.z / equidistance).round() as i64;
+        let est_maitresse = k.rem_euclid(maitresse) == 0;
+        let calque = if est_maitresse { CALQUE_MAITRESSES } else { CALQUE_NORMALES };
+        let pl = LwPolyline { vertices: c.points.iter().map(|q| PolyVertex::new(*q)).collect(), closed: c.fermee, const_width: 0.0, elevation: c.z, plinegen: false };
+        s.add_entity_on(EntityKind::LwPolyline(pl), Some(calque))?;
+        if est_maitresse {
+            maitresses += 1;
+            if cotes && let Some(t) = cote_de_courbe(&c.points, c.z, hauteur) {
+                s.add_entity_on(t, Some(CALQUE_MAITRESSES))?;
+            }
+        } else {
+            normales += 1;
+        }
+    }
+    s.echo(format!("Courbes : {normales} normales, {maitresses} maîtresses (équidistance {equidistance})."));
+    Ok(json!({ "normales": normales, "maitresses": maitresses }))
+}
+
+/// La cote d'une courbe : au milieu de la polyligne, orientée selon elle et lisible.
+fn cote_de_courbe(points: &[Vec2], z: f64, hauteur: f64) -> Option<EntityKind> {
+    let i = points.len() / 2;
+    let a = *points.get(i.saturating_sub(1))?;
+    let b = *points.get(i)?;
+    let mut angle = (b.y - a.y).atan2(b.x - a.x);
+    if angle > std::f64::consts::FRAC_PI_2 || angle <= -std::f64::consts::FRAC_PI_2 {
+        angle += std::f64::consts::PI;
+    }
+    let milieu = Vec2::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
+    let mut t = etiquette(Vec3::new(milieu.x, milieu.y, z), 0.0, hauteur, texte_cote(z));
+    if let EntityKind::Text(txt) = &mut t {
+        txt.insert = Vec3::new(milieu.x, milieu.y, z);
+        txt.align_pt = Some(txt.insert);
+        txt.halign = HAlign::Center;
+        txt.valign = VAlign::Middle;
+        txt.rotation = angle;
+    }
+    Some(t)
 }

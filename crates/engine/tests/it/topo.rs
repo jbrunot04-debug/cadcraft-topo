@@ -123,3 +123,51 @@ fn mnt_refuse_des_points_alignes() {
     let e = s.execute("mnt", &json!({})).unwrap_err().to_string();
     assert!(e.contains("MNT impossible"), "{e}");
 }
+
+fn cone_semis() -> String {
+    let mut t = String::from("0 0 0 10\n");
+    for i in 0..16 {
+        let a = i as f64 * std::f64::consts::TAU / 16.0;
+        t.push_str(&format!("{} {:.6} {:.6} 0\n", i + 1, 10.0 * a.cos(), 10.0 * a.sin()));
+    }
+    t
+}
+
+fn polylignes(s: &Session) -> Vec<(String, f64, bool)> {
+    entites(s)
+        .into_iter()
+        .filter_map(|e| if let EntityKind::LwPolyline(p) = &e.kind { Some((e.common.layer.clone(), p.elevation, p.closed)) } else { None })
+        .collect()
+}
+
+#[test]
+fn courbes_range_maitresses_et_normales_avec_leur_altitude() {
+    let mut s = Session::new();
+    s.execute("topoimport", &json!({ "text": cone_semis(), "ordre": "MXYZ", "etiquettes": false })).unwrap();
+    s.execute("mnt", &json!({})).unwrap();
+    let r = s.execute("courbes", &json!({ "equidistance": 2.0, "maitresse": 2 })).unwrap();
+    assert_eq!(r["normales"], 2);
+    assert_eq!(r["maitresses"], 2);
+    let pl = polylignes(&s);
+    assert_eq!(pl.len(), 4);
+    assert!(pl.iter().all(|(_, _, fermee)| *fermee));
+    let calque = |z: f64| pl.iter().find(|(_, e, _)| *e == z).map(|(c, _, _)| c.clone()).unwrap();
+    assert_eq!(calque(4.0), "COURBES_MAITRESSES");
+    assert_eq!(calque(8.0), "COURBES_MAITRESSES");
+    assert_eq!(calque(2.0), "COURBES_NORMALES");
+    assert_eq!(calque(6.0), "COURBES_NORMALES");
+    let t = textes(&s);
+    assert!(t.contains(&("COURBES_MAITRESSES".into(), "4".into())), "{t:?}");
+    assert!(t.contains(&("COURBES_MAITRESSES".into(), "8".into())), "{t:?}");
+    assert_eq!(t.len(), 2, "cotes seulement sur les maîtresses");
+}
+
+#[test]
+fn courbes_exige_une_equidistance_positive_et_un_mnt() {
+    let mut s = Session::new();
+    assert!(s.execute("courbes", &json!({ "equidistance": 1.0 })).is_err(), "pas de MNT");
+    s.execute("topoimport", &json!({ "text": cone_semis(), "ordre": "MXYZ", "etiquettes": false })).unwrap();
+    s.execute("mnt", &json!({})).unwrap();
+    assert!(s.execute("courbes", &json!({ "equidistance": 0.0 })).is_err());
+    assert!(s.execute("courbes", &json!({})).is_err());
+}

@@ -1,0 +1,183 @@
+//! Courbes de niveau d'un MNT.
+
+use std::collections::HashMap;
+
+use super::Tin;
+use crate::Vec2;
+
+/// Une courbe de niveau : son altitude, ses points en XY, fermée ou non.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Courbe {
+    pub z: f64,
+    pub points: Vec<Vec2>,
+    pub fermee: bool,
+}
+
+/// Un segment de courbe dans un triangle : ses deux bouts, chacun repéré par l'arête traversée.
+type Segment = ((u32, u32), Vec2, (u32, u32), Vec2);
+
+/// Les courbes de niveau de `tin` tous les `equidistance` (altitudes multiples de
+/// l'équidistance). Un sommet pile à l'altitude d'une courbe compte comme au-dessus : la courbe
+/// passe par lui sans segment en double. Une équidistance nulle, négative ou non finie ne donne
+/// rien.
+pub fn courbes_de_niveau(tin: &Tin, equidistance: f64) -> Vec<Courbe> {
+    if !(equidistance.is_finite() && equidistance > 0.0) {
+        return Vec::new();
+    }
+    // PHASE 1 : les segments de chaque triangle, rangés par niveau k (z = k × équidistance).
+    let mut par_niveau: HashMap<i64, Vec<Segment>> = HashMap::new();
+    for tri in &tin.triangles {
+        let Some(v) = tri.iter().map(|&i| tin.sommets.get(i as usize).copied()).collect::<Option<Vec<_>>>() else { continue };
+        let zmin = v.iter().map(|p| p.z).fold(f64::INFINITY, f64::min);
+        let zmax = v.iter().map(|p| p.z).fold(f64::NEG_INFINITY, f64::max);
+        if !(zmin.is_finite() && zmax.is_finite()) {
+            continue;
+        }
+        let k0 = (zmin / equidistance).floor() as i64 + 1;
+        let k1 = (zmax / equidistance).floor() as i64;
+        for k in k0..=k1 {
+            let niveau = k as f64 * equidistance;
+            if niveau <= zmin {
+                continue;
+            }
+            let mut bouts: Vec<((u32, u32), Vec2)> = Vec::with_capacity(2);
+            for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                let (pa, pb) = (v[a], v[b]);
+                if (pa.z >= niveau) != (pb.z >= niveau) {
+                    let t = (niveau - pa.z) / (pb.z - pa.z);
+                    let cle = (tri[a].min(tri[b]), tri[a].max(tri[b]));
+                    bouts.push((cle, Vec2::new(pa.x + t * (pb.x - pa.x), pa.y + t * (pb.y - pa.y))));
+                }
+            }
+            if let [(c1, p1), (c2, p2)] = bouts[..] {
+                par_niveau.entry(k).or_default().push((c1, p1, c2, p2));
+            }
+        }
+    }
+    // PHASE 2 : chaîner les segments de chaque niveau par leurs arêtes communes.
+    let mut niveaux: Vec<i64> = par_niveau.keys().copied().collect();
+    niveaux.sort_unstable();
+    let mut courbes = Vec::new();
+    for k in niveaux {
+        let segs = &par_niveau[&k];
+        for points_et_fermee in chainer(segs) {
+            let (points, fermee) = points_et_fermee;
+            if points.len() >= 2 {
+                courbes.push(Courbe { z: k as f64 * equidistance, points, fermee });
+            }
+        }
+    }
+    courbes
+}
+
+fn chainer(segs: &[Segment]) -> Vec<(Vec<Vec2>, bool)> {
+    let mut par_arete: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    for (i, (c1, _, c2, _)) in segs.iter().enumerate() {
+        par_arete.entry(*c1).or_default().push(i);
+        par_arete.entry(*c2).or_default().push(i);
+    }
+    let mut vu = vec![false; segs.len()];
+    let mut sortie = Vec::new();
+    // Les bouts libres (bord du MNT) d'abord : courbes ouvertes ; puis le reste : boucles.
+    let mut departs: Vec<(usize, (u32, u32))> = Vec::new();
+    for (i, (c1, _, c2, _)) in segs.iter().enumerate() {
+        for c in [c1, c2] {
+            if par_arete.get(c).is_some_and(|v| v.len() == 1) {
+                departs.push((i, *c));
+            }
+        }
+    }
+    let ouvertes = departs.len();
+    departs.extend(segs.iter().enumerate().map(|(i, s)| (i, s.0)));
+    for (n, (depart, cle_entree)) in departs.into_iter().enumerate() {
+        if vu[depart] {
+            continue;
+        }
+        let mut points: Vec<Vec2> = Vec::new();
+        let (mut s, mut entree) = (depart, cle_entree);
+        loop {
+            vu[s] = true;
+            let (c1, p1, c2, p2) = segs[s];
+            let (pe, cs, ps) = if c1 == entree { (p1, c2, p2) } else { (p2, c1, p1) };
+            ajouter(&mut points, pe);
+            ajouter(&mut points, ps);
+            match par_arete.get(&cs).and_then(|v| v.iter().copied().find(|&j| !vu[j])) {
+                Some(j) => {
+                    s = j;
+                    entree = cs;
+                }
+                None => break,
+            }
+        }
+        let fermee = n >= ouvertes;
+        if fermee && points.len() > 2 && points.first().zip(points.last()).is_some_and(|(a, b)| a.dist(*b) <= 1e-9) {
+            points.pop();
+        }
+        sortie.push((points, fermee));
+    }
+    sortie
+}
+
+fn ajouter(points: &mut Vec<Vec2>, p: Vec2) {
+    if !points.last().is_some_and(|d| d.dist(p) <= 1e-9) {
+        points.push(p);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Vec3;
+    use crate::topo::trianguler;
+
+    fn cone() -> Tin {
+        let mut pts = vec![Vec3::new(0.0, 0.0, 10.0)];
+        pts.extend((0..16).map(|i| {
+            let a = i as f64 * std::f64::consts::TAU / 16.0;
+            Vec3::new(10.0 * a.cos(), 10.0 * a.sin(), 0.0)
+        }));
+        trianguler(&pts, &[], None).unwrap()
+    }
+
+    fn pas_de_doublon_consecutif(c: &Courbe) -> bool {
+        c.points.windows(2).all(|w| w[0].dist(w[1]) > 1e-9)
+    }
+
+    #[test]
+    fn un_cone_donne_des_courbes_fermees_concentriques() {
+        let cs = courbes_de_niveau(&cone(), 2.0);
+        let mut z: Vec<f64> = cs.iter().map(|c| c.z).collect();
+        z.sort_by(f64::total_cmp);
+        assert_eq!(z, vec![2.0, 4.0, 6.0, 8.0]);
+        assert!(cs.iter().all(|c| c.fermee && c.points.len() >= 16 && pas_de_doublon_consecutif(c)));
+        let rayon = |z: f64| {
+            let c = cs.iter().find(|c| c.z == z).unwrap();
+            c.points.iter().map(|p| p.dist(Vec2::ZERO)).sum::<f64>() / c.points.len() as f64
+        };
+        assert!(rayon(2.0) > rayon(4.0) && rayon(4.0) > rayon(6.0) && rayon(6.0) > rayon(8.0));
+    }
+
+    #[test]
+    fn un_plan_incline_donne_des_droites_ouvertes() {
+        let pts: Vec<Vec3> = (0..=10).flat_map(|i| (0..=10).map(move |j| Vec3::new(i as f64, j as f64, i as f64))).collect();
+        let cs = courbes_de_niveau(&trianguler(&pts, &[], None).unwrap(), 1.0);
+        for z in 1..=9 {
+            let c: Vec<&Courbe> = cs.iter().filter(|c| c.z == z as f64).collect();
+            assert_eq!(c.len(), 1, "une seule courbe à z = {z}");
+            assert!(!c[0].fermee);
+            assert!(c[0].points.iter().all(|p| (p.x - z as f64).abs() < 1e-9), "z = {z}");
+            assert!(pas_de_doublon_consecutif(c[0]));
+        }
+        for z in [0.0, 10.0] {
+            let c: Vec<&Courbe> = cs.iter().filter(|c| c.z == z).collect();
+            assert!(c.len() <= 1, "z = {z} : {} courbes", c.len());
+            assert!(c.iter().all(|c| pas_de_doublon_consecutif(c)));
+        }
+    }
+
+    #[test]
+    fn une_equidistance_invalide_ne_donne_rien() {
+        assert!(courbes_de_niveau(&cone(), 0.0).is_empty());
+        assert!(courbes_de_niveau(&cone(), f64::NAN).is_empty());
+    }
+}
