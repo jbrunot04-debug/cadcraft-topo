@@ -21,7 +21,8 @@ const PROFONDEUR_RUPTURE: u32 = 12;
 /// l'arête extérieure est plus longue sont retirés, de proche en proche, pour ne pas fermer les
 /// concavités. Les points confondus en XY (< 1e-9 près) ne comptent qu'une fois.
 pub fn trianguler(points: &[Vec3], ruptures: &[Vec<Vec3>], arete_max: Option<f64>) -> Result<Tin, String> {
-    let tous: Vec<Vec3> = points.iter().chain(ruptures.iter().flatten()).copied().filter(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite()).collect();
+    let tous: Vec<Vec3> =
+        points.iter().chain(ruptures.iter().flatten()).copied().filter(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite()).collect();
     if tous.len() < 3 {
         return Err("MNT impossible : il faut au moins 3 points".into());
     }
@@ -283,7 +284,8 @@ impl Triangulation {
             return;
         }
         let (pa, pb) = (self.sommet(a), self.sommet(b));
-        let m = Vec3::new((pa.0 + pb.0) / 2.0 + self.origine.0, (pa.1 + pb.1) / 2.0 + self.origine.1, (self.z[a as usize] + self.z[b as usize]) / 2.0);
+        let m =
+            Vec3::new((pa.0 + pb.0) / 2.0 + self.origine.0, (pa.1 + pb.1) / 2.0 + self.origine.1, (self.z[a as usize] + self.z[b as usize]) / 2.0);
         let im = self.inserer(m);
         self.forcer_arete(a, im, profondeur - 1);
         self.forcer_arete(im, b, profondeur - 1);
@@ -356,7 +358,11 @@ impl Tin {
         let p = (x, y);
         for tri in &self.triangles {
             let [a, b, c] = tri.map(|i| self.sommets.get(i as usize).copied().unwrap_or(Vec3::new(f64::NAN, f64::NAN, f64::NAN)));
-            if x < a.x.min(b.x).min(c.x) - 1e-9 || x > a.x.max(b.x).max(c.x) + 1e-9 || y < a.y.min(b.y).min(c.y) - 1e-9 || y > a.y.max(b.y).max(c.y) + 1e-9 {
+            if x < a.x.min(b.x).min(c.x) - 1e-9
+                || x > a.x.max(b.x).max(c.x) + 1e-9
+                || y < a.y.min(b.y).min(c.y) - 1e-9
+                || y > a.y.max(b.y).max(c.y) + 1e-9
+            {
                 continue;
             }
             let (pa, pb, pc) = ((a.x, a.y), (b.x, b.y), (c.x, c.y));
@@ -476,10 +482,8 @@ mod tests {
 
     #[test]
     fn altitude_interpole_dans_le_plan_et_rien_dehors() {
-        let pts: Vec<Vec3> = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (4.0, 6.0)]
-            .iter()
-            .map(|&(x, y)| Vec3::new(x, y, x + 2.0 * y))
-            .collect();
+        let pts: Vec<Vec3> =
+            [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (4.0, 6.0)].iter().map(|&(x, y)| Vec3::new(x, y, x + 2.0 * y)).collect();
         let t = trianguler(&pts, &[], None).unwrap();
         assert!((t.altitude(3.0, 4.0).unwrap() - 11.0).abs() < 1e-9);
         assert!((t.altitude(7.5, 1.25).unwrap() - 10.0).abs() < 1e-9);

@@ -15,9 +15,9 @@ mod intersect;
 mod mat;
 mod nurbs;
 pub mod region;
-pub mod topo;
 mod spline;
 mod spline_fit;
+pub mod topo;
 mod vec;
 
 pub use bounds::Bounds2;

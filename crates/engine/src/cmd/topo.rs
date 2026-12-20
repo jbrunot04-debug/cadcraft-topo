@@ -4,12 +4,12 @@
 use std::collections::HashMap;
 
 use cadcraft_doc::{EntityKind, HAlign, Handle, LwPolyline, Point, PolyfaceMesh, Text, VAlign};
-use cadcraft_geom::{PolyVertex, Vec2, Vec3};
 use cadcraft_geom::topo::{PointTopo, Tin, courbes_de_niveau, lire_semis, trianguler};
+use cadcraft_geom::{PolyVertex, Vec2, Vec3};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, bad, bool_or, size_param, str_param, targets};
-use crate::{Result, Session};
+use super::{CommandSpec, bad, bool_or, point_req, size_param, str_param, targets};
+use crate::{Accept, EngineError, Input, Interactive, Prompt, Result, Session, Step};
 
 /// Deux points plus proches que ça en XY (1 mm) sont des doublons : on garde le premier.
 pub(crate) const TOL_DOUBLON: f64 = 0.001;
@@ -27,21 +27,27 @@ pub const CALQUE_MAITRESSES: &str = "COURBES_MAITRESSES";
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        CommandSpec::new("topoimport", "Importer un semis de points", run_topoimport)
-            .menu(&["Topo", "Importer un semis de points"])
+        CommandSpec::new("topoimport", "Import Survey Points", run_topoimport)
+            .menu(&["Tools", "Survey", "Import Survey Points"])
             .params(
                 "{path? | text?, ordre?: MXYZC|MXYZ|XYZ|XYZC (défaut MXYZC), hauteurTexte? (défaut 0.5), etiquettes?: bool (défaut true)} → {lues, importees, ignorees: [{ligne, raison}], calques}",
-            ),
-        CommandSpec::new("mnt", "Créer le MNT", run_mnt)
-            .menu(&["Topo", "Créer le MNT"])
+            )
+            .interactive(|_| Ok(Box::new(TopoImportM))),
+        CommandSpec::new("mnt", "Create Terrain Model", run_mnt)
+            .menu(&["Tools", "Survey", "Create Terrain Model"])
             .params(
                 "{handles? (défaut : la sélection, sinon tous les points de l'espace courant), ruptures?: [handles de polylignes 3D], areteMax?: longueur maximale d'arête} → {handle, sommets, triangles}",
             ),
-        CommandSpec::new("courbes", "Courbes de niveau", run_courbes)
-            .menu(&["Topo", "Courbes de niveau"])
+        CommandSpec::new("courbes", "Contour Lines", run_courbes)
+            .menu(&["Tools", "Survey", "Contour Lines"])
             .params(
                 "{handle? (MNT ; défaut : le maillage sélectionné, sinon le dernier du calque MNT), equidistance (> 0), maitresse?: une courbe sur N (défaut 5), cotes?: bool (défaut true), hauteurTexte? (défaut 0.5)} → {normales, maitresses}",
-            ),
+            )
+            .interactive(|_| Ok(Box::new(CourbesM::default()))),
+        CommandSpec::new("altimnt", "Elevation on Terrain Model", run_altimnt)
+            .menu(&["Tools", "Survey", "Elevation on Terrain Model"])
+            .params("{at: [x, y], handle? (MNT, défaut comme COURBES), etiquette?: bool (défaut false), hauteurTexte? (défaut 0.5)} → {z}")
+            .interactive(|_| Ok(Box::new(AltiMntM))),
     ]
 }
 
@@ -51,7 +57,8 @@ fn texte_source(cmd: &str, p: &Value) -> Result<String> {
         {
             let path = _path;
             crate::file_access::check_read(path).map_err(|e| bad(cmd, e))?;
-            let bytes = crate::capped_read::read_capped(std::path::Path::new(path), MAX_SEMIS_BYTES).map_err(|e| bad(cmd, format!("{path} : {e}")))?;
+            let bytes =
+                crate::capped_read::read_capped(std::path::Path::new(path), MAX_SEMIS_BYTES).map_err(|e| bad(cmd, format!("{path} : {e}")))?;
             return Ok(String::from_utf8_lossy(&bytes).into_owned());
         }
         #[cfg(target_arch = "wasm32")]
@@ -165,7 +172,12 @@ fn handles_de(cmd: &str, p: &Value, cle: &str) -> Result<Vec<Handle>> {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Array(a)) => a
             .iter()
-            .map(|v| v.as_str().and_then(Handle::parse_hex).or_else(|| v.as_u64().map(Handle)).ok_or_else(|| bad(cmd, format!("`{cle}` : {v} n'est pas un handle"))))
+            .map(|v| {
+                v.as_str()
+                    .and_then(Handle::parse_hex)
+                    .or_else(|| v.as_u64().map(Handle))
+                    .ok_or_else(|| bad(cmd, format!("`{cle}` : {v} n'est pas un handle")))
+            })
             .collect(),
         Some(v) => Err(bad(cmd, format!("`{cle}` doit être une liste de handles, reçu {v}"))),
     }
@@ -177,7 +189,9 @@ fn run_mnt(s: &mut Session, p: &Value) -> Result<Value> {
     let choisis = targets(s, p)?;
     let doc = s.doc()?;
     let points: Vec<Vec3> = if choisis.is_empty() {
-        doc.space(&s.space()).map(|st| st.iter().filter_map(|e| if let EntityKind::Point(pt) = &e.kind { Some(pt.p) } else { None }).collect()).unwrap_or_default()
+        doc.space(&s.space())
+            .map(|st| st.iter().filter_map(|e| if let EntityKind::Point(pt) = &e.kind { Some(pt.p) } else { None }).collect())
+            .unwrap_or_default()
     } else {
         choisis.iter().filter_map(|h| doc.entity(*h)).filter_map(|e| if let EntityKind::Point(pt) = &e.kind { Some(pt.p) } else { None }).collect()
     };
@@ -187,7 +201,9 @@ fn run_mnt(s: &mut Session, p: &Value) -> Result<Value> {
         match doc.entity(h).map(|e| &e.kind) {
             Some(EntityKind::Polyline3d(pl)) => {
                 let mut pts = pl.points.clone();
-                if pl.closed && let Some(premier) = pts.first().copied() {
+                if pl.closed
+                    && let Some(premier) = pts.first().copied()
+                {
                     pts.push(premier);
                 }
                 ruptures.push(pts);
@@ -223,7 +239,11 @@ pub(crate) fn mnt_choisi(s: &Session, cmd: &str, p: &Value) -> Result<Tin> {
     };
     let m = match p.get("handle") {
         Some(v) if !v.is_null() => {
-            let h = v.as_str().and_then(Handle::parse_hex).or_else(|| v.as_u64().map(Handle)).ok_or_else(|| bad(cmd, format!("`handle` : {v} n'est pas un handle")))?;
+            let h = v
+                .as_str()
+                .and_then(Handle::parse_hex)
+                .or_else(|| v.as_u64().map(Handle))
+                .ok_or_else(|| bad(cmd, format!("`handle` : {v} n'est pas un handle")))?;
             Some(maillage(h).ok_or_else(|| bad(cmd, format!("{} n'est pas un maillage polyface", h.hex())))?)
         }
         _ => s.selection().into_iter().find_map(maillage).or_else(|| {
@@ -288,7 +308,13 @@ fn run_courbes(s: &mut Session, p: &Value) -> Result<Value> {
         let k = (c.z / equidistance).round() as i64;
         let est_maitresse = k.rem_euclid(maitresse) == 0;
         let calque = if est_maitresse { CALQUE_MAITRESSES } else { CALQUE_NORMALES };
-        let pl = LwPolyline { vertices: c.points.iter().map(|q| PolyVertex::new(*q)).collect(), closed: c.fermee, const_width: 0.0, elevation: c.z, plinegen: false };
+        let pl = LwPolyline {
+            vertices: c.points.iter().map(|q| PolyVertex::new(*q)).collect(),
+            closed: c.fermee,
+            const_width: 0.0,
+            elevation: c.z,
+            plinegen: false,
+        };
         s.add_entity_on(EntityKind::LwPolyline(pl), Some(calque))?;
         if est_maitresse {
             maitresses += 1;
@@ -322,4 +348,115 @@ fn cote_de_courbe(points: &[Vec2], z: f64, hauteur: f64) -> Option<EntityKind> {
         txt.rotation = angle;
     }
     Some(t)
+}
+
+fn run_altimnt(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "altimnt";
+    let at = point_req(CMD, p, "at")?;
+    let hauteur = size_param(CMD, p, "hauteurTexte", false)?.unwrap_or(HAUTEUR_TEXTE);
+    let tin = mnt_choisi(s, CMD, p)?;
+    let z = tin.altitude(at.x, at.y).ok_or_else(|| bad(CMD, format!("le point ({:.3}, {:.3}) est hors du MNT", at.x, at.y)))?;
+    if bool_or(p, "etiquette", false) {
+        s.add_entity_on(etiquette(Vec3::new(at.x, at.y, z), 0.0, hauteur, format!("{z:.2}")), Some(CALQUE_ALT))?;
+    }
+    s.echo(format!("Z = {z:.3}"));
+    Ok(json!({ "z": z }))
+}
+
+// ---------- invites (menu et ligne de commande) ----------
+
+/// Lance `run` ; une erreur de paramètres est affichée au lieu d'interrompre la session.
+fn executer_et_afficher(s: &mut Session, r: Result<Value>) -> Result<()> {
+    match r {
+        Ok(_) => Ok(()),
+        Err(EngineError::BadParams { msg, .. }) => {
+            s.echo(msg);
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+struct TopoImportM;
+
+impl Interactive for TopoImportM {
+    fn name(&self) -> &'static str {
+        "TOPOIMPORT"
+    }
+    fn prompt(&self, _: &Session) -> Prompt {
+        Prompt::new("Fichier du semis de points (matricule X Y Z code)", Accept::TEXT)
+    }
+    fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
+        let Input::Text(t) = i else { return Ok(if matches!(i, Input::Cancel | Input::Enter) { Step::Cancel } else { Step::Continue }) };
+        let chemin = t.trim().trim_matches('"');
+        if chemin.is_empty() {
+            return Ok(Step::Cancel);
+        }
+        let r = run_topoimport(s, &json!({ "path": chemin }));
+        executer_et_afficher(s, r)?;
+        Ok(Step::Done)
+    }
+}
+
+#[derive(Default)]
+struct CourbesM {
+    equidistance: Option<f64>,
+}
+
+impl Interactive for CourbesM {
+    fn name(&self) -> &'static str {
+        "COURBES"
+    }
+    fn prompt(&self, _: &Session) -> Prompt {
+        match self.equidistance {
+            None => Prompt::new("Équidistance des courbes", Accept::NUMBER).default("1"),
+            Some(_) => Prompt::new("Une courbe maîtresse toutes les N courbes", Accept::NUMBER).default("5"),
+        }
+    }
+    fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
+        let texte = match i {
+            Input::Cancel => return Ok(Step::Cancel),
+            Input::Enter => String::new(),
+            Input::Text(t) => t,
+            _ => return Ok(Step::Continue),
+        };
+        let Some(e) = self.equidistance else {
+            let e = if texte.trim().is_empty() { Some(1.0) } else { super::machines::number(texte.trim()) };
+            match e.filter(|e| e.is_finite() && *e > 0.0) {
+                Some(e) => self.equidistance = Some(e),
+                None => s.echo("L'équidistance doit être un nombre positif."),
+            }
+            return Ok(Step::Continue);
+        };
+        let m = if texte.trim().is_empty() { Some(5) } else { texte.trim().parse::<u64>().ok().filter(|m| *m >= 1) };
+        let Some(m) = m else {
+            s.echo("Il faut un entier ≥ 1.");
+            return Ok(Step::Continue);
+        };
+        let r = run_courbes(s, &json!({ "equidistance": e, "maitresse": m }));
+        executer_et_afficher(s, r)?;
+        Ok(Step::Done)
+    }
+}
+
+struct AltiMntM;
+
+impl Interactive for AltiMntM {
+    fn name(&self) -> &'static str {
+        "ALTIMNT"
+    }
+    fn prompt(&self, _: &Session) -> Prompt {
+        Prompt::new("Point où lire l'altitude (Entrée pour finir)", Accept::POINT)
+    }
+    fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
+        match i {
+            Input::Point(p) => {
+                let r = run_altimnt(s, &json!({ "at": [p.x, p.y] }));
+                executer_et_afficher(s, r)?;
+                Ok(Step::Continue)
+            }
+            Input::Enter | Input::Cancel => Ok(Step::Done),
+            _ => Ok(Step::Continue),
+        }
+    }
 }

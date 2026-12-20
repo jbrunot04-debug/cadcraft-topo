@@ -171,3 +171,71 @@ fn courbes_exige_une_equidistance_positive_et_un_mnt() {
     assert!(s.execute("courbes", &json!({ "equidistance": 0.0 })).is_err());
     assert!(s.execute("courbes", &json!({})).is_err());
 }
+
+#[test]
+fn altimnt_interpole_dans_une_face() {
+    let mut s = Session::new();
+    s.execute("topoimport", &json!({ "text": PLAN, "ordre": "MXYZ", "etiquettes": false })).unwrap();
+    s.execute("mnt", &json!({})).unwrap();
+    let z = s.execute("altimnt", &json!({ "at": [3.0, 4.0] })).unwrap()["z"].as_f64().unwrap();
+    assert!((z - 11.0).abs() < 1e-9, "{z}");
+    assert!(s.log.iter().any(|l| l.contains("Z = 11.000")), "{:?}", s.log.last());
+    assert!(textes(&s).is_empty());
+}
+
+#[test]
+fn altimnt_peut_poser_l_etiquette() {
+    let mut s = Session::new();
+    s.execute("topoimport", &json!({ "text": PLAN, "ordre": "MXYZ", "etiquettes": false })).unwrap();
+    s.execute("mnt", &json!({})).unwrap();
+    s.execute("altimnt", &json!({ "at": [3.0, 4.0], "etiquette": true })).unwrap();
+    assert_eq!(textes(&s), vec![("TOPO_ALT".to_string(), "11.00".to_string())]);
+}
+
+#[test]
+fn altimnt_refuse_un_point_hors_du_mnt() {
+    let mut s = Session::new();
+    s.execute("topoimport", &json!({ "text": PLAN, "ordre": "MXYZ", "etiquettes": false })).unwrap();
+    s.execute("mnt", &json!({})).unwrap();
+    let e = s.execute("altimnt", &json!({ "at": [50.0, 50.0] })).unwrap_err().to_string();
+    assert!(e.contains("hors du MNT"), "{e}");
+}
+
+// ---------- au clavier / au menu (invites) ----------
+
+#[test]
+fn topoimport_au_clavier_demande_le_fichier() {
+    let dir = crate::temp_dir::TempDir::new("topo");
+    let chemin = dir.file("semis.txt", SEMIS);
+    let mut s = Session::new();
+    s.cmdline("topoimport").unwrap();
+    s.cmdline(&chemin).unwrap();
+    assert_eq!(points(&s).len(), 3);
+}
+
+#[test]
+fn courbes_au_clavier_demande_l_equidistance_puis_la_maitresse() {
+    let mut s = Session::new();
+    s.execute("topoimport", &json!({ "text": cone_semis(), "ordre": "MXYZ", "etiquettes": false })).unwrap();
+    s.cmdline("mnt").unwrap();
+    s.cmdline("courbes").unwrap();
+    s.cmdline("2").unwrap();
+    s.cmdline("2").unwrap();
+    let pl = polylignes(&s);
+    assert_eq!(pl.len(), 4);
+    assert_eq!(pl.iter().filter(|(c, _, _)| c == "COURBES_MAITRESSES").count(), 2);
+}
+
+#[test]
+fn altimnt_au_clavier_donne_le_z_de_chaque_point_jusqu_a_entree() {
+    let mut s = Session::new();
+    s.execute("topoimport", &json!({ "text": PLAN, "ordre": "MXYZ", "etiquettes": false })).unwrap();
+    s.execute("mnt", &json!({})).unwrap();
+    s.cmdline("altimnt").unwrap();
+    s.cmdline("3,4").unwrap();
+    s.cmdline("2,3").unwrap();
+    assert!(s.log.iter().any(|l| l.contains("Z = 11.000")), "{:?}", s.log);
+    assert!(s.log.iter().any(|l| l.contains("Z = 8.000")), "{:?}", s.log);
+    s.cmdline("50,50").unwrap();
+    assert!(s.log.iter().any(|l| l.contains("hors du MNT")), "{:?}", s.log);
+}
