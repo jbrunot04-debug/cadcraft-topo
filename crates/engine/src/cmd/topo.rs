@@ -3,12 +3,12 @@
 
 use std::collections::HashMap;
 
-use cadcraft_doc::{EntityKind, HAlign, Point, Text, VAlign};
+use cadcraft_doc::{EntityKind, HAlign, Handle, Point, PolyfaceMesh, Text, VAlign};
 use cadcraft_geom::Vec3;
-use cadcraft_geom::topo::{PointTopo, lire_semis};
+use cadcraft_geom::topo::{PointTopo, Tin, lire_semis, trianguler};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, bad, bool_or, size_param, str_param};
+use super::{CommandSpec, bad, bool_or, size_param, str_param, targets};
 use crate::{Result, Session};
 
 /// Deux points plus proches que ça en XY (1 mm) sont des doublons : on garde le premier.
@@ -21,6 +21,7 @@ const HAUTEUR_TEXTE: f64 = 0.5;
 pub const CALQUE_POINTS: &str = "TOPO_POINTS";
 pub const CALQUE_MAT: &str = "TOPO_MAT";
 pub const CALQUE_ALT: &str = "TOPO_ALT";
+pub const CALQUE_MNT: &str = "MNT";
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -28,6 +29,11 @@ pub fn specs() -> Vec<CommandSpec> {
             .menu(&["Topo", "Importer un semis de points"])
             .params(
                 "{path? | text?, ordre?: MXYZC|MXYZ|XYZ|XYZC (défaut MXYZC), hauteurTexte? (défaut 0.5), etiquettes?: bool (défaut true)} → {lues, importees, ignorees: [{ligne, raison}], calques}",
+            ),
+        CommandSpec::new("mnt", "Créer le MNT", run_mnt)
+            .menu(&["Topo", "Créer le MNT"])
+            .params(
+                "{handles? (défaut : la sélection, sinon tous les points de l'espace courant), ruptures?: [handles de polylignes 3D], areteMax?: longueur maximale d'arête} → {handle, sommets, triangles}",
             ),
     ]
 }
@@ -144,4 +150,58 @@ fn numeros_de_ligne(texte: &str, ignorees: &[(usize, String)]) -> Vec<usize> {
         .filter(|(i, l)| !l.trim().trim_start_matches('\u{feff}').is_empty() && !ignorees.iter().any(|(n, _)| *n == i + 1))
         .map(|(i, _)| i + 1)
         .collect()
+}
+
+/// Les handles d'une liste JSON (`ruptures`).
+fn handles_de(cmd: &str, p: &Value, cle: &str) -> Result<Vec<Handle>> {
+    match p.get(cle) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| v.as_str().and_then(Handle::parse_hex).or_else(|| v.as_u64().map(Handle)).ok_or_else(|| bad(cmd, format!("`{cle}` : {v} n'est pas un handle"))))
+            .collect(),
+        Some(v) => Err(bad(cmd, format!("`{cle}` doit être une liste de handles, reçu {v}"))),
+    }
+}
+
+fn run_mnt(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "mnt";
+    // PHASE 1 : les points (sélection, sinon tous les points de l'espace courant).
+    let choisis = targets(s, p)?;
+    let doc = s.doc()?;
+    let points: Vec<Vec3> = if choisis.is_empty() {
+        doc.space(&s.space()).map(|st| st.iter().filter_map(|e| if let EntityKind::Point(pt) = &e.kind { Some(pt.p) } else { None }).collect()).unwrap_or_default()
+    } else {
+        choisis.iter().filter_map(|h| doc.entity(*h)).filter_map(|e| if let EntityKind::Point(pt) = &e.kind { Some(pt.p) } else { None }).collect()
+    };
+    // PHASE 2 : les lignes de rupture.
+    let mut ruptures: Vec<Vec<Vec3>> = Vec::new();
+    for h in handles_de(CMD, p, "ruptures")? {
+        match doc.entity(h).map(|e| &e.kind) {
+            Some(EntityKind::Polyline3d(pl)) => {
+                let mut pts = pl.points.clone();
+                if pl.closed && let Some(premier) = pts.first().copied() {
+                    pts.push(premier);
+                }
+                ruptures.push(pts);
+            }
+            Some(_) => return Err(bad(CMD, format!("la rupture {} n'est pas une polyligne 3D", h.hex()))),
+            None => return Err(bad(CMD, format!("rupture {} introuvable", h.hex()))),
+        }
+    }
+    let arete_max = size_param(CMD, p, "areteMax", false)?;
+    // PHASE 3 : triangulation et maillage.
+    let tin = trianguler(&points, &ruptures, arete_max).map_err(|e| bad(CMD, e))?;
+    let (sommets, triangles) = (tin.sommets.len(), tin.triangles.len());
+    let h = s.add_entity_on(EntityKind::PolyfaceMesh(polyface_de(&tin)), Some(CALQUE_MNT))?;
+    s.echo(format!("MNT : {} points, {sommets} sommets, {triangles} triangles.", points.len()));
+    Ok(json!({ "handle": h.hex(), "sommets": sommets, "triangles": triangles }))
+}
+
+/// Un MNT en maillage polyface (indices 1-based, 4e indice 0 pour un triangle).
+pub(crate) fn polyface_de(tin: &Tin) -> PolyfaceMesh {
+    PolyfaceMesh {
+        vertices: tin.sommets.clone(),
+        faces: tin.triangles.iter().map(|t| [t[0] as i32 + 1, t[1] as i32 + 1, t[2] as i32 + 1, 0]).collect(),
+    }
 }

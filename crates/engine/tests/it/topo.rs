@@ -72,3 +72,54 @@ fn topoimport_refuse_un_fichier_sans_point_valide() {
     assert!(s.execute("topoimport", &json!({ "text": "MAT;X;Y;Z\n" })).is_err());
     assert!(s.execute("topoimport", &json!({})).is_err());
 }
+
+fn mnt(s: &Session) -> Option<cadcraft_engine::doc::PolyfaceMesh> {
+    entites(s).into_iter().find_map(|e| match e.kind {
+        EntityKind::PolyfaceMesh(m) if e.common.layer == "MNT" => Some(m),
+        _ => None,
+    })
+}
+
+/// Plan z = x + 2y sur un carré 0..10 avec un point intérieur.
+const PLAN: &str = "1 0 0 0\n2 10 0 10\n3 10 10 30\n4 0 10 20\n5 4 6 16\n";
+
+#[test]
+fn mnt_triangule_tous_les_points_sans_selection() {
+    let mut s = Session::new();
+    s.execute("topoimport", &json!({ "text": PLAN, "ordre": "MXYZ" })).unwrap();
+    let r = s.execute("mnt", &json!({})).unwrap();
+    assert!(r["triangles"].as_u64().unwrap() >= 3);
+    assert_eq!(r["sommets"], 5);
+    let m = mnt(&s).expect("un maillage sur le calque MNT");
+    assert_eq!(m.faces.len() as u64, r["triangles"].as_u64().unwrap());
+    assert!(m.faces.iter().all(|f| f[3] == 0 && f[..3].iter().all(|&i| i >= 1 && i as usize <= m.vertices.len())));
+    s.cmdline("zoom e").ok();
+    // ID lit le Z sur les arêtes du maillage : milieu de l'arête (0,0)-(4,6), z = x + 2y = 8.
+    let z = s.execute("id", &json!({ "at": [2.0, 3.0] })).unwrap()["z"].as_f64().unwrap();
+    assert!((z - 8.0).abs() < 1e-6, "{z}");
+}
+
+#[test]
+fn mnt_respecte_une_ligne_de_rupture() {
+    let mut s = Session::new();
+    s.execute("topoimport", &json!({ "text": "1 0 0 0\n2 10 0 10\n3 0 10 10\n4 9 9 0\n", "ordre": "MXYZ", "etiquettes": false })).unwrap();
+    let pts: Vec<String> = points(&s).iter().map(|e| e.handle.hex()).collect();
+    let rupture = s
+        .add_entity(EntityKind::Polyline3d(cadcraft_engine::doc::Polyline3d {
+            points: vec![cadcraft_engine::geom::Vec3::new(10.0, 0.0, 10.0), cadcraft_engine::geom::Vec3::new(0.0, 10.0, 10.0)],
+            closed: false,
+        }))
+        .unwrap();
+    s.execute("mnt", &json!({ "handles": pts, "ruptures": [rupture.hex()] })).unwrap();
+    let m = mnt(&s).unwrap();
+    // Delaunay seul passerait par la diagonale (0,0)-(9,9) à z = 0 ; la rupture impose (5, 5, 10).
+    assert!(m.vertices.iter().any(|v| (v.x - 5.0).abs() < 1e-9 && (v.y - 5.0).abs() < 1e-9 && (v.z - 10.0).abs() < 1e-9), "{:?}", m.vertices);
+}
+
+#[test]
+fn mnt_refuse_des_points_alignes() {
+    let mut s = Session::new();
+    s.execute("topoimport", &json!({ "text": "0 0 1\n1 1 1\n2 2 1\n", "ordre": "XYZ", "etiquettes": false })).unwrap();
+    let e = s.execute("mnt", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("MNT impossible"), "{e}");
+}
