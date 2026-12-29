@@ -1,6 +1,7 @@
 #[path = "../support/temp_dir.rs"]
 mod temp_dir;
 
+mod plans;
 mod topo;
 
 mod acadver;

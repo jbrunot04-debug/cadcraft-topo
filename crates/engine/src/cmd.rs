@@ -48,6 +48,7 @@ pub use draw2::breakline::BreaklineOptions;
 pub(crate) use props::UNIT_RANGES;
 pub use props::{MatchProps, text_styles_in_use};
 pub(crate) use props::{current_color_value, set_current_color_value};
+mod plans;
 mod qselect;
 mod selecttools;
 mod settings;
@@ -235,6 +236,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(constraints::specs());
         v.extend(lisp::specs());
         v.extend(topo::specs());
+        v.extend(plans::specs());
         v
     })
 }
