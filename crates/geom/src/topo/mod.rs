@@ -1,6 +1,7 @@
 //! Topographie : semis de points, triangulation (MNT), courbes de niveau.
 
 pub mod courbes;
+pub mod plan;
 pub mod semis;
 pub mod tin;
 
