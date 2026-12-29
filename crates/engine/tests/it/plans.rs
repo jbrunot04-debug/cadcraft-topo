@@ -212,6 +212,7 @@ fn l_echelle_graphique_a_une_longueur_ronde() {
     // 1/500 : 50 mm de papier = 25 m → 50 m (100 mm), le plus petit pas 1-2-5 d'au moins 50 mm.
     assert!(textes.iter().any(|t| t == "50 m"), "{textes:?}");
     assert!(sur_calque(&s, "Planche 1", "PLAN_HABILLAGE").iter().any(|k| matches!(k, EntityKind::Solid(_))));
+    assert!(sur_calque(&s, "Planche 1", "PLAN_HABILLAGE").iter().any(|k| matches!(k, EntityKind::Wipeout(_))), "fond masqué sous l'échelle");
 }
 
 #[test]
@@ -252,4 +253,137 @@ fn l_habillage_se_desactive() {
     assert!(sur_calque(&s, "Planche 1", "PLAN_CARROYAGE").is_empty());
     assert!(nord(&s).is_none());
     assert!(!sur_calque(&s, "Planche 1", "PLAN_HABILLAGE").iter().any(|k| matches!(k, EntityKind::Solid(_))));
+}
+
+// ---------- PLANSERIE ----------
+
+fn axe(s: &mut Session, sommets: Value) -> String {
+    let r = s.execute("pline", &json!({ "vertices": sommets })).unwrap();
+    r["handle"].as_str().map(str::to_string).unwrap_or_else(|| s.doc().unwrap().model.iter().last().unwrap().handle.hex())
+}
+
+#[test]
+fn planserie_decoupe_un_axe_en_planches_numerotees() {
+    let mut s = session_metrique();
+    let h = axe(&mut s, json!([[0.0, 0.0], [600.0, 0.0]]));
+    // A3 paysage au 1/500 : 400 mm de large = 200 m ; pas 180 m → 4 planches.
+    let r = s.execute("planserie", &json!({ "axe": h, "titre": "Voirie" })).unwrap();
+    assert_eq!(r["planches"].as_array().unwrap().len(), 4, "{r}");
+    for i in 1..=4 {
+        let c = cartouche(&s, &format!("Planche {i}"));
+        assert_eq!(attr(&c, "PLANCHE"), format!("{i}/4"));
+        assert_eq!(attr(&c, "TITRE"), "Voirie");
+    }
+    assert_eq!(cadres(&s).len(), 4);
+    let dernier = fenetre(&s, "Planche 4");
+    assert!((dernier.view_center.x - 500.0).abs() < 1e-6, "dernière planche calée sur la fin de l'axe");
+}
+
+#[test]
+fn planserie_tourne_les_planches_le_long_de_l_axe() {
+    let mut s = session_metrique();
+    let h = axe(&mut s, json!([[0.0, 0.0], [0.0, 150.0]]));
+    s.execute("planserie", &json!({ "axe": h })).unwrap();
+    let v = fenetre(&s, "Planche 1");
+    assert!((v.twist + std::f64::consts::FRAC_PI_2).abs() < 1e-9, "axe vertical : vue tournée de -90°");
+}
+
+#[test]
+fn planserie_refuse_un_axe_invalide() {
+    let mut s = session_metrique();
+    assert!(s.execute("planserie", &json!({})).is_err());
+    assert!(s.execute("planserie", &json!({ "axe": "FFFFFF" })).is_err());
+    s.execute("circle", &json!({ "center": [0, 0], "radius": 5 })).unwrap();
+    let cercle = s.doc().unwrap().model.iter().last().unwrap().handle.hex();
+    let e = s.execute("planserie", &json!({ "axe": cercle })).unwrap_err().to_string();
+    assert!(e.contains("polyligne") || e.contains("ligne"), "{e}");
+    let h = axe(&mut s, json!([[0.0, 0.0], [600.0, 0.0]]));
+    assert!(s.execute("planserie", &json!({ "axe": h, "recouvrement": 0.8 })).is_err());
+    assert!(s.doc().unwrap().layouts.iter().all(|l| !l.name.starts_with("Planche")));
+}
+
+// ---------- PLANINDICE ----------
+
+#[test]
+fn planindice_fait_monter_l_indice_et_decale_les_revisions() {
+    let mut s = session_metrique();
+    s.execute("planprojet", &json!({ "champs": { "DESSINATEUR": "J. D." } })).unwrap();
+    s.execute("plan", &json!({})).unwrap();
+    s.execute("plan", &json!({})).unwrap();
+    let r = s.execute("planindice", &json!({ "objet": "Ajout des réseaux", "date": "05/01/2027" })).unwrap();
+    assert_eq!(r["indice"], "B");
+    assert_eq!(r["cartouches"], 2);
+    s.execute("planindice", &json!({ "objet": "Reprise des cotes", "date": "12/01/2027", "presentation": "Planche 2" })).unwrap();
+    let c1 = cartouche(&s, "Planche 1");
+    let c2 = cartouche(&s, "Planche 2");
+    assert_eq!(attr(&c1, "INDICE"), "B");
+    assert_eq!(attr(&c2, "INDICE"), "C");
+    assert_eq!(attr(&c2, "REV1"), "C - 12/01/2027 - Reprise des cotes - J. D.");
+    assert_eq!(attr(&c2, "REV2"), "B - 05/01/2027 - Ajout des réseaux - J. D.");
+    assert!(attr(&c2, "REV3").starts_with("A - "), "{}", attr(&c2, "REV3"));
+}
+
+#[test]
+fn planindice_sans_objet_ou_sans_planche_est_refuse() {
+    let mut s = session_metrique();
+    assert!(s.execute("planindice", &json!({ "objet": "x" })).is_err(), "aucune planche");
+    s.execute("plan", &json!({})).unwrap();
+    assert!(s.execute("planindice", &json!({})).is_err());
+    assert!(s.execute("planindice", &json!({ "objet": "x", "presentation": "Inconnue" })).is_err());
+}
+
+#[test]
+fn planindice_apres_z_passe_a_aa() {
+    let mut s = session_metrique();
+    s.execute("plan", &json!({})).unwrap();
+    let r = s.execute("planindice", &json!({ "objet": "x", "indice": "Z" })).unwrap();
+    assert_eq!(r["indice"], "Z");
+    let r = s.execute("planindice", &json!({ "objet": "y" })).unwrap();
+    assert_eq!(r["indice"], "AA");
+}
+
+// ---------- invites ----------
+
+#[test]
+fn plan_au_clavier() {
+    let mut s = session_metrique();
+    s.cmdline("plan").unwrap();
+    s.cmdline("10,20").unwrap(); // centre
+    s.cmdline("A4").unwrap(); // format
+    s.cmdline("portrait").unwrap();
+    s.cmdline("200").unwrap(); // échelle
+    s.cmdline("").unwrap(); // rotation 0
+    s.cmdline("Plan de masse").unwrap();
+    let c = cartouche(&s, "Planche 1");
+    assert_eq!(attr(&c, "FORMAT"), "A4");
+    assert_eq!(attr(&c, "ECHELLE"), "1/200");
+    assert_eq!(attr(&c, "TITRE"), "Plan de masse");
+    assert!(fenetre(&s, "Planche 1").view_center.dist(Vec2::new(10.0, 20.0)) < 1e-9);
+}
+
+// ---------- mise en page serrée ----------
+
+#[test]
+fn en_a4_portrait_l_echelle_graphique_evite_le_cartouche() {
+    let mut s = session_metrique();
+    s.execute("plan", &json!({ "format": "A4", "orientation": "portrait", "echelle": 1000 })).unwrap();
+    let c = cartouche(&s, "Planche 1");
+    let (cx, cy) = (c.insert.x, c.insert.y);
+    for k in sur_calque(&s, "Planche 1", "PLAN_HABILLAGE") {
+        let pts: Vec<Vec2> = match k {
+            EntityKind::Solid(so) => so.corners.iter().map(|p| Vec2::new(p.x, p.y)).collect(),
+            EntityKind::Text(t) => vec![Vec2::new(t.insert.x, t.insert.y)],
+            _ => continue,
+        };
+        for p in pts {
+            assert!(!(p.x > cx - 180.0 && p.x < cx && p.y > cy && p.y < cy + 62.0), "échelle graphique sous le cartouche : {p:?}");
+        }
+    }
+}
+
+#[test]
+fn les_cadres_des_planches_sont_geles_dans_les_fenetres() {
+    let mut s = session_metrique();
+    s.execute("plan", &json!({})).unwrap();
+    assert!(fenetre(&s, "Planche 1").frozen_layers.iter().any(|l| l == "PLAN_CADRES"));
 }

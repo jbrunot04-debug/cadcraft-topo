@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use cadcraft_doc::{Block, Entity, EntityKind, HAlign, Insert, Line, LwPolyline, Solid, Space, VAlign, Viewport};
+use cadcraft_doc::{Block, Entity, EntityKind, HAlign, Insert, Line, LwPolyline, Solid, Space, VAlign, Viewport, Wipeout};
 use cadcraft_geom::topo::plan::{pas_rond, segment_dans_rect};
 use cadcraft_geom::{Bounds2, PolyVertex, Vec2, Vec3};
 
@@ -90,7 +90,16 @@ pub(crate) fn habiller(s: &mut Session, nom: &str, vp: &Viewport, reserve: &[Bou
     if o.barre {
         let longueur_m = pas_rond(BARRE_MIN / f);
         let longueur = longueur_m * f;
-        let a = Vec2::new(cadre.min.x + 8.0, cadre.min.y + 10.0);
+        // En bas à gauche ; au-dessus du cartouche quand la place manque à côté.
+        let zone = |a: Vec2| Bounds2::new(a - Vec2::new(6.0, 7.0), a + Vec2::new(longueur + 12.0, 9.0));
+        let mut a = Vec2::new(cadre.min.x + 8.0, cadre.min.y + 10.0);
+        if let Some(r) = libres.iter().find(|r| chevauche(r, &zone(a))) {
+            a.y = r.max.y + 10.0;
+        }
+        // Un fond masqué, pour lire l'échelle par-dessus le dessin.
+        let fond = zone(a);
+        let bord = vec![fond.min, Vec2::new(fond.max.x, fond.min.y), fond.max, Vec2::new(fond.min.x, fond.max.y)];
+        ajouter(s, &papier, CALQUE_HABILLAGE, EntityKind::Wipeout(Wipeout { boundary: bord }))?;
         let case = longueur / 4.0;
         for i in 0..4 {
             let (p, q) = (a + Vec2::new(i as f64 * case, 0.0), a + Vec2::new((i + 1) as f64 * case, 2.0));
@@ -106,7 +115,7 @@ pub(crate) fn habiller(s: &mut Session, nom: &str, vp: &Viewport, reserve: &[Bou
             CALQUE_HABILLAGE,
             texte(a + Vec2::new(0.0, 4.0), 3.0, &format!("Échelle {}", o.texte_echelle()), 0.0, HAlign::Left, VAlign::Baseline),
         )?;
-        libres.push(Bounds2::new(a - Vec2::new(6.0, 7.0), a + Vec2::new(longueur + 12.0, 9.0)));
+        libres.push(zone(a));
     }
 
     // PHASE 3 : le carroyage : des croisillons aux nœuds, les coordonnées sur le bord haut et gauche.
@@ -115,6 +124,10 @@ pub(crate) fn habiller(s: &mut Session, nom: &str, vp: &Viewport, reserve: &[Bou
         carroyage(s, &papier, vp, cadre, &libres, f)?;
     }
     Ok(())
+}
+
+fn chevauche(a: &Bounds2, b: &Bounds2) -> bool {
+    a.min.x < b.max.x && b.min.x < a.max.x && a.min.y < b.max.y && b.min.y < a.max.y
 }
 
 fn carroyage(s: &mut Session, papier: &Space, vp: &Viewport, cadre: Bounds2, libres: &[Bounds2], f: f64) -> Result<()> {
@@ -128,7 +141,7 @@ fn carroyage(s: &mut Session, papier: &Space, vp: &Viewport, cadre: Bounds2, lib
     if i1 - i0 > 500 || j1 - j0 > 500 {
         return Ok(());
     }
-    let libre = |b: Bounds2| !libres.iter().any(|z| z.min.x < b.max.x && b.min.x < z.max.x && z.min.y < b.max.y && b.min.y < z.max.y);
+    let libre = |b: Bounds2| !libres.iter().any(|z| chevauche(z, &b));
     let interieur = cadre.expand(-1e-9);
 
     // Les croisillons.

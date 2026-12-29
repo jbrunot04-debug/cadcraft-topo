@@ -36,9 +36,9 @@ pub struct CadreAxe {
 }
 
 /// Découpe l'axe (polyligne) en cadres de `longueur`, chacun décalé de
-/// `longueur × (1 − recouvrement)` (recouvrement borné à 0..0,9). Le centre d'un cadre est le
-/// milieu de la corde entre ses deux abscisses (la dernière bornée à la fin de l'axe), sa
-/// rotation l'angle de cette corde. Un axe plus court qu'un cadre en donne un ; un axe sans
+/// `longueur × (1 − recouvrement)` (recouvrement borné à 0..0,9), le dernier calé sur la fin de
+/// l'axe. Le centre d'un cadre est le milieu de la corde entre ses deux abscisses, sa rotation
+/// l'angle de cette corde. Un axe plus court qu'un cadre en donne un ; un axe sans
 /// longueur ou une longueur non positive n'en donne aucun.
 pub fn decouper_axe(axe: &[Vec2], longueur: f64, recouvrement: f64) -> Vec<CadreAxe> {
     let pts: Vec<Vec2> = axe.iter().copied().filter(|p| p.is_finite()).collect();
@@ -65,7 +65,7 @@ pub fn decouper_axe(axe: &[Vec2], longueur: f64, recouvrement: f64) -> Vec<Cadre
     };
     (0..n)
         .map(|i| {
-            let debut = i as f64 * pas;
+            let debut = (i as f64 * pas).min((total - longueur).max(0.0));
             let (a, b) = (point(debut), point((debut + longueur).min(total)));
             let d = b - a;
             CadreAxe { centre: (a + b) * 0.5, rotation: d.y.atan2(d.x) }
@@ -125,7 +125,7 @@ mod tests {
         let c = decouper_axe(&axe, 100.0, 0.1);
         assert_eq!(c.len(), 3);
         let x: Vec<f64> = c.iter().map(|c| c.centre.x).collect();
-        assert!((x[0] - 50.0).abs() < 1e-9 && (x[1] - 140.0).abs() < 1e-9 && (x[2] - 215.0).abs() < 1e-9, "{x:?}");
+        assert!((x[0] - 50.0).abs() < 1e-9 && (x[1] - 140.0).abs() < 1e-9 && (x[2] - 200.0).abs() < 1e-9, "{x:?}");
         assert!(c.iter().all(|c| c.rotation.abs() < 1e-12));
     }
 
