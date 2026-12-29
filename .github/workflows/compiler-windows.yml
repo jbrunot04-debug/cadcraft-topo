@@ -1,0 +1,48 @@
+# Compile CADCraft (avec les fonctions topo et plans) pour Windows et met le résultat à
+# télécharger dans l'onglet Actions du dépôt. Se lance à chaque envoi de code sur une branche
+# de travail, ou à la main (bouton « Run workflow » / « Re-run jobs »).
+name: Compiler pour Windows
+
+on:
+  push:
+    branches: [plans-lot2, topo-lot1]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compiler-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    if: github.repository == 'jbrunot04-debug/cadcraft-topo'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Installer Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+
+      - name: Compiler
+        run: cargo build --release --locked -p cadcraft -p cadcraft-cli
+
+      - name: Préparer le dossier à télécharger
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force CADCraft | Out-Null
+          Copy-Item target/release/cadcraft.exe, target/release/cadcraft-cli.exe CADCraft/
+          Copy-Item LICENSE-MIT, LICENSE-APACHE, NOTICE CADCraft/
+          Set-Content CADCraft/LISEZMOI.txt "Double-cliquez sur cadcraft.exe pour lancer CADCraft.`r`nFonctions topo : menu Outils > Topo. Plans et cartouches : menu Outils > Plans.`r`nVersion : ${{ github.ref_name }} ${{ github.sha }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CADCraft-Windows
+          path: CADCraft
+          retention-days: 30
